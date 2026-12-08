@@ -36,8 +36,9 @@ class HealthResponse(BaseModel):
 class ModelInfo(BaseModel):
     model_version: str
     runtime: str
-    preprocess: str
-    image_size: int
+    preprocess: dict  # resize / crop / mean / std / layout, from preprocess.json
+    image_size: int  # side of the square the network sees
+    temperature: float  # calibration: probabilities are softmax(logits / temperature)
     classes: list[str]
     thresholds: dict[str, float]
     metrics: dict | None = None  # validation results saved by the training notebook

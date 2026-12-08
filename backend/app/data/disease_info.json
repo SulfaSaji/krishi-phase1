@@ -1,5 +1,5 @@
 {
-  "_note": "Keyed by class id, so the order of the model's outputs does not matter here. The order comes from paddy_model/class_names.json. The advice lines are generic cultural practices only (no chemical names or doses), matching the Crop Health Agent design. Replace them with the KAU-sourced Generic Treatment Protocol table when it is ready.",
+  "_note": "Keyed by class id, so the order of the model's outputs does not matter here. The order comes from disease_classifier_v1/class_names.json. The advice lines are generic cultural practices only (no chemical names or doses), matching the Crop Health Agent design. Replace them with the KAU-sourced Generic Treatment Protocol table when it is ready.",
   "diseases": {
     "bacterial_leaf_blight": {
       "name": "Bacterial Leaf Blight",

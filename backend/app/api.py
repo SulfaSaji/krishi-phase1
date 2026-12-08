@@ -46,8 +46,9 @@ def model_info(clf: Classifier | None = Depends(get_classifier)):
     return ModelInfo(
         model_version=s.model_version,
         runtime=clf.runtime,
-        preprocess=clf.preprocess,
-        image_size=s.image_size,
+        preprocess=clf.spec.describe(),
+        image_size=clf.spec.crop,
+        temperature=clf.temperature,
         classes=clf.class_ids,
         thresholds={"high": s.high_confidence, "low": s.low_confidence},
         metrics=load_metrics(s.metrics_path),

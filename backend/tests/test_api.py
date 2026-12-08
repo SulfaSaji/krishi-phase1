@@ -14,9 +14,11 @@ from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.services.classifier import Classifier  # noqa: E402
 from app.services.knowledge import load_knowledge  # noqa: E402
+from app.services.preprocess import ModelSpec  # noqa: E402
 
 S = Settings()
 IDS, DISEASES = load_knowledge(S.class_names_path, S.disease_info_path)
+SPEC = ModelSpec.load(S.preprocess_path)
 
 
 def _jpeg(w=300, h=200) -> bytes:
@@ -26,8 +28,8 @@ def _jpeg(w=300, h=200) -> bytes:
 
 
 def _backend(x):
-    out = np.full((1, 10), 0.01, np.float32)
-    out[0, IDS.index("blast")] = 0.91
+    out = np.zeros((1, 10), np.float32)  # logits
+    out[0, IDS.index("blast")] = 5.0
     return out
 
 
@@ -35,7 +37,7 @@ def _backend(x):
 def client():
     app = create_app()
     with TestClient(app) as c:  # the lifespan runs first; then swap in a fake model
-        app.state.classifier = Classifier(_backend, IDS, DISEASES, replace(S, max_upload_bytes=1024 * 1024), preprocess="none")
+        app.state.classifier = Classifier(_backend, IDS, DISEASES, replace(S, max_upload_bytes=1024 * 1024), SPEC, temperature=1.0)
         yield c
 
 
@@ -45,7 +47,7 @@ def test_health(client):
 
 def test_model_info(client):
     body = client.get("/api/model/info").json()
-    assert body["classes"] == IDS and body["preprocess"] == "none"
+    assert body["classes"] == IDS and body["image_size"] == 384 and body["preprocess"]["layout"] == "NCHW"
 
 
 def test_predict_ok(client):

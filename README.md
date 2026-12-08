@@ -2,20 +2,20 @@
 
 The Disease/Pest CNN tool of the Crop Health Agent, as a single service.
 
-- **Backend:** FastAPI + Pydantic. Loads the trained MobileNetV2 model once, answers `POST /api/leaf/predict`.
+- **Backend:** FastAPI + Pydantic + ONNX Runtime. Loads the trained model once, answers `POST /api/leaf/predict`.
 - **Frontend:** React web app (Vite), mobile-first and tap-first. Works on a phone browser or a laptop.
-- **Model:** `paddy_model/mobilenetv2_paddy_final.keras`, 10 paddy classes.
+- **Model:** `disease_classifier_v1/model.onnx` (EfficientNetV2-S, 384 px), 10 paddy classes.
 
 ```
 Krishimitra/
-  paddy_model/   the trained model, class_names.json, metrics, plots (your training output, unchanged)
+  disease_classifier_v1/  model.onnx, class_names.json, preprocess.json, temperature.json, metrics, plots (training output, unchanged)
   backend/       FastAPI service, tests, scripts
   frontend/      React app
 ```
 
 ## Run it (Windows PowerShell)
 
-Backend, in one window. Use Python 3.10 to 3.12.
+Backend, in one window. Use Python 3.10 or newer.
 ```powershell
 cd Krishimitra\backend
 python -m venv .venv
@@ -23,7 +23,7 @@ python -m venv .venv
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
-Wait for `Loaded keras model: 10 classes, preprocess=none`. Then open http://localhost:8000/health: it should say `"model_loaded": true`. http://localhost:8000/docs lets you try the API with a photo.
+Wait for `Loaded onnx from ...model.onnx: 10 classes, input (1, 3, 384, 384), temperature 0.589`. Then open http://localhost:8000/health: it should say `"model_loaded": true`. http://localhost:8000/docs lets you try the API with a photo.
 
 Frontend, in a second window:
 ```powershell
@@ -35,22 +35,31 @@ Open http://localhost:5173. To try it on a phone, connect the phone to the same 
 
 **One service for a demo or deployment:** run `npm run build` in `frontend`, then start the backend as above. FastAPI serves the built app too, at http://localhost:8000.
 
-## Preprocessing: this model scales pixels itself
+## How a photo reaches the model
 
-The model's first layer is `Rescaling(1/127.5, offset -1)` (named `mobilenet_preprocess`). So the server sends **raw 0-255 pixels**. If it also applied MobileNetV2 scaling, the model would normalise twice and give wrong answers. `PREPROCESS=auto` (the default) detects this from the loaded model, and the startup log prints the mode it chose. Leave it on `auto`.
+The server reads `disease_classifier_v1/preprocess.json` and repeats the training transform exactly:
+
+1. Decode, apply the phone's EXIF rotation, convert to RGB.
+2. Resize the shorter side to 384 px (bilinear, antialiased), then cut out the centred 384 x 384 square.
+3. Scale pixels to 0..1, then `(x - 0.5) / 0.5`, giving -1..1.
+4. Send as NCHW float32 to the `image` input. Horizontal-flip TTA is built into the model.
+5. Turn the `logits` output into probabilities with `softmax(logits / T)`, where `T = 0.589` comes from `temperature.json` (fitted on the validation set, so a reported 90% is right about 90% of the time).
+
+To ship a new model, drop its folder next to this one and set `MODEL_DIR` (and `ONNX_FILE` if the file is not called `model.onnx`). Nothing in the code is tied to one model's size or normalisation.
 
 ## What the model can and cannot do
 
-From `paddy_model/metrics.json` and the classification report (validation set, 2081 images):
+From `disease_classifier_v1/metrics.json` and `classification_report.txt` (held-out test set, 1514 images):
 
 | | |
 |---|---|
-| Top-1 accuracy | 79.5% |
-| Top-3 accuracy | 95.2% |
-| Weakest classes (F1) | bacterial leaf blight 0.64, downy mildew 0.70, brown spot 0.75 |
-| Most common mix-up | normal leaves predicted as hispa (36 of 339) |
+| Top-1 accuracy | 97.4% |
+| Top-3 accuracy | 99.4% |
+| Macro F1 | 0.969 |
+| Calibration error (ECE) | 0.005 |
+| Weakest classes (recall) | downy mildew 0.90, tungro 0.95, bacterial panicle blight 0.96 |
 
-Your training notes say these numbers are slightly optimistic, because the validation set was also used for early stopping. So the model is right about four times in five, and the right answer is almost always in its top three. The app is built around that: it always shows the top three candidates, hedges its wording below the high-confidence threshold, and sends low-confidence scans to KVK / Krishi Bhavan.
+The previous MobileNetV2 model scored 79.5% top-1 on validation. Test photos come from the same dataset as the training photos, so expect lower accuracy on real field photos taken with different phones and light. The app still always shows the top three candidates, hedges its wording below the high-confidence threshold, and sends low-confidence scans to KVK / Krishi Bhavan.
 
 ## Confidence levels
 
@@ -80,20 +89,17 @@ It prints accuracy per confidence band. Choose `HIGH_CONFIDENCE` where accuracy 
     {"rank": 2, "label": "bacterial_leaf_blight", "name": "Bacterial Leaf Blight", "confidence": 0.3594, "is_healthy": false},
     {"rank": 3, "label": "brown_spot", "name": "Brown Spot", "confidence": 0.0865, "is_healthy": false}
   ],
-  "model_version": "mobilenetv2_paddy_final (keras)", "inference_ms": 120.0
+  "model_version": "disease_classifier_v1 (onnx)", "inference_ms": 450.0
 }
 ```
-Also: `GET /health` and `GET /api/model/info` (classes, thresholds, validation metrics). Errors: 400 unreadable or too small photo, 413 too large, 503 model not loaded.
+Also: `GET /health` and `GET /api/model/info` (classes, preprocessing, temperature, thresholds, test metrics). Errors: 400 unreadable or too small photo, 413 too large, 503 model not loaded.
 
 ## Tests
 ```powershell
-cd backend;  python -m tests.test_core                       # 24 tests, no extra installs
-cd backend;  pip install -r requirements-dev.txt; pytest     # adds the HTTP tests
+cd backend;  python -m tests.test_core                       # core tests, model faked
+cd backend;  pip install -r requirements-dev.txt; pytest     # adds the HTTP tests and real-model tests on the sample photos
 cd frontend; npm test                                        # 21 tests, no extra installs
 ```
-
-## Optional: lighter serving with ONNX
-`pip install onnx tf2onnx`, then `python -m scripts.convert_onnx`. It exports the model, checks it against the Keras version, and deletes the file if they disagree. With an `.onnx` file present the server uses it automatically, so production can install `requirements-onnx.txt` (no TensorFlow).
 
 ## Still to do
 - `backend/app/data/disease_info.json` holds generic cultural-practice advice I wrote as a placeholder. Replace it with the KAU-sourced treatment table from the architecture.

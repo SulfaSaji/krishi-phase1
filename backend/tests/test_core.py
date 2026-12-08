@@ -1,4 +1,4 @@
-"""Core tests: no TensorFlow or FastAPI needed.
+"""Core tests: no onnxruntime or FastAPI needed (the model is faked).
 
 Run:  python -m tests.test_core        (works without pytest)
   or: pytest
@@ -12,13 +12,14 @@ from PIL import Image
 
 from app.config import Settings, load_settings
 from app.schemas import ScanResponse
-from app.services.classifier import Classifier, build_result, confidence_level
-from app.services.knowledge import KnowledgeError, load_class_ids, load_knowledge
-from app.services.preprocess import InvalidImageError, decode_image, normalize, resolve_preprocess, to_batch
+from app.services.classifier import Classifier, build_result, calibrated_softmax, confidence_level
+from app.services.knowledge import KnowledgeError, load_class_ids, load_knowledge, load_temperature
+from app.services.preprocess import InvalidImageError, ModelSpec, decode_image, normalize, to_batch
 from scripts.evaluate import summarize
 
 S = Settings()
 IDS, DISEASES = load_knowledge(S.class_names_path, S.disease_info_path)
+SPEC = ModelSpec.load(S.preprocess_path)
 BLAST, NORMAL, TUNGRO = IDS.index("blast"), IDS.index("normal"), IDS.index("tungro")
 
 # The order printed by the training notebook (train_ds.class_indices).
@@ -35,16 +36,17 @@ def _img(w=640, h=480, fmt="JPEG", mode="RGB", color=(30, 140, 60)) -> bytes:
 
 
 def _fake(top: int, p: float, n: int = 10):
-    """A model that puts probability p on class `top` and spreads the rest evenly."""
+    """A model whose logits give probability p on class `top` (at temperature 1) and spread the rest evenly."""
     def backend(x):
-        out = np.full((1, n), (1 - p) / (n - 1), np.float32)
+        assert x.shape == SPEC.input_shape and x.dtype == np.float32
+        out = np.full((1, n), (1 - p) / (n - 1), np.float64)
         out[0, top] = p
-        return out
+        return np.log(out).astype(np.float32)
     return backend
 
 
 def _clf(backend, **over):
-    return Classifier(backend, IDS, DISEASES, replace(S, **over), preprocess="none")
+    return Classifier(backend, IDS, DISEASES, replace(S, **over), SPEC, temperature=1.0)
 
 
 # ---- knowledge ---------------------------------------------------------
@@ -83,26 +85,53 @@ def test_duplicate_class_ids_rejected():
     raise AssertionError("expected KnowledgeError")
 
 
+# ---- model files -------------------------------------------------------
+def test_preprocess_spec_matches_training():
+    assert SPEC.input_name == "image" and SPEC.output_name == "logits"
+    assert SPEC.resize_to == SPEC.crop == 384 and SPEC.layout == "NCHW"
+    assert SPEC.mean == (0.5, 0.5, 0.5) and SPEC.std == (0.5, 0.5, 0.5)
+    assert SPEC.input_shape == (1, 3, 384, 384)
+
+
+def test_temperature_is_loaded():
+    t = load_temperature(S.temperature_path)
+    assert 0.5 < t < 0.7
+    import tempfile, pathlib
+    assert load_temperature(pathlib.Path(tempfile.mkdtemp()) / "missing.json") == 1.0
+
+
 # ---- preprocessing -----------------------------------------------------
 def test_decode_shape_and_range():
-    arr = decode_image(_img(), 224)
-    assert arr.shape == (224, 224, 3) and arr.dtype == np.float32 and 0 <= arr.min() <= arr.max() <= 255
+    arr = decode_image(_img(), 384, 384)
+    assert arr.shape == (384, 384, 3) and arr.dtype == np.float32 and 0 <= arr.min() <= arr.max() <= 255
+
+
+def test_resize_shorter_side_then_center_crop():
+    # 600x300: left/right 150 px red, centre 300 px green. Shorter side -> 384 gives 768x384;
+    # the centred 384 crop must be all green, nothing squashed in from the sides.
+    im = Image.new("RGB", (600, 300), (255, 0, 0))
+    im.paste((0, 255, 0), (150, 0, 450, 300))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    arr = decode_image(buf.getvalue(), 384, 384)
+    assert arr.shape == (384, 384, 3)
+    assert arr[:, 2:-2, 1].min() > 240 and arr[:, 2:-2, 0].max() < 15
 
 
 def test_png_rgba_and_grayscale_are_accepted():
-    assert decode_image(_img(fmt="PNG", mode="RGBA", color=(10, 200, 10, 128)), 224).shape == (224, 224, 3)
-    assert decode_image(_img(fmt="PNG", mode="L", color=120), 224).shape == (224, 224, 3)
+    assert decode_image(_img(fmt="PNG", mode="RGBA", color=(10, 200, 10, 128)), 384, 384).shape == (384, 384, 3)
+    assert decode_image(_img(fmt="PNG", mode="L", color=120), 384, 384).shape == (384, 384, 3)
 
 
-def test_normalize_modes():
-    a = np.array([0.0, 127.5, 255.0], np.float32)
-    assert np.array_equal(normalize(a, "none"), a)
-    assert np.allclose(normalize(a, "mobilenet_v2"), [-1, 0, 1])
-    assert np.allclose(normalize(a, "rescale"), [0, 0.5, 1])
+def test_normalize_to_minus_one_one():
+    a = np.array([[[0.0, 127.5, 255.0]]], np.float32)
+    assert np.allclose(normalize(a, SPEC), [[[-1, 0, 1]]])
 
 
-def test_batch_shape():
-    assert to_batch(_img(), 224, "none").shape == (1, 224, 224, 3)
+def test_batch_is_nchw():
+    x = to_batch(_img(color=(255, 0, 0)), SPEC)
+    assert x.shape == (1, 3, 384, 384) and x.dtype == np.float32 and x.flags["C_CONTIGUOUS"]
+    assert np.allclose(x[0, 0], 1.0, atol=0.02) and np.allclose(x[0, 1], -1.0, atol=0.02)  # red channel first
 
 
 def test_phone_rotation_is_applied():
@@ -113,15 +142,15 @@ def test_phone_rotation_is_applied():
     exif[0x0112] = 6
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=95, exif=exif)
-    arr = decode_image(buf.getvalue(), 224)
-    assert arr[20, 112, 0] > 200 and arr[20, 112, 2] < 60      # top is now red
-    assert arr[200, 112, 2] > 200 and arr[200, 112, 0] < 60    # bottom is now blue
+    arr = decode_image(buf.getvalue(), 384, 384)
+    assert arr[20, 192, 0] > 200 and arr[20, 192, 2] < 60      # top is now red
+    assert arr[360, 192, 2] > 200 and arr[360, 192, 0] < 60    # bottom is now blue
 
 
 def test_bad_uploads_are_rejected_with_friendly_errors():
     for data in (b"not an image", b"", _img()[:200]):
         try:
-            decode_image(data, 224)
+            decode_image(data, 384, 384)
         except InvalidImageError as exc:
             assert "photo" in str(exc).lower()
         else:
@@ -130,7 +159,7 @@ def test_bad_uploads_are_rejected_with_friendly_errors():
 
 def test_tiny_image_rejected():
     try:
-        decode_image(_img(20, 20), 224)
+        decode_image(_img(20, 20), 384, 384)
     except InvalidImageError as exc:
         assert "too small" in str(exc)
         return
@@ -142,25 +171,19 @@ def test_decompression_bomb_rejected():
     buf = io.BytesIO()
     Image.new("1", (10000, 10000), 0).save(buf, "PNG")
     try:
-        decode_image(buf.getvalue(), 224)
+        decode_image(buf.getvalue(), 384, 384)
     except InvalidImageError:
         return
     raise AssertionError("expected InvalidImageError")
 
 
-def test_resolve_preprocess_protects_against_double_scaling():
-    assert resolve_preprocess("auto", "keras", True) == "none"            # this model: Rescaling inside
-    assert resolve_preprocess("auto", "keras", False) == "mobilenet_v2"   # a model without it
-    assert resolve_preprocess("auto", "onnx", None) == "none"
-    assert resolve_preprocess("rescale", "keras", True) == "rescale"      # explicit override wins
-
-
 # ---- settings ----------------------------------------------------------
 def test_settings_defaults_and_validation():
     s = load_settings({})
-    assert s.preprocess == "auto" and s.low_confidence < s.high_confidence
-    assert s.model_path.name == "mobilenetv2_paddy_final.keras" and s.model_path.parent.name == "paddy_model"
-    for bad in ({"PREPROCESS": "wat"}, {"LOW_CONFIDENCE": "0.9", "HIGH_CONFIDENCE": "0.8"}, {"TOP_K": "0"}):
+    assert s.low_confidence < s.high_confidence
+    assert s.onnx_path.name == "model.onnx" and s.onnx_path.parent.name == "disease_classifier_v1"
+    assert s.model_version == "disease_classifier_v1"
+    for bad in ({"LOW_CONFIDENCE": "0.9", "HIGH_CONFIDENCE": "0.8"}, {"TOP_K": "0"}):
         try:
             load_settings(bad)
         except ValueError:
@@ -212,10 +235,14 @@ def test_healthy_leaf_messages():
     assert r["is_healthy"] is True
 
 
-def test_logits_are_softmaxed():
-    clf = _clf(lambda x: np.arange(10, dtype=np.float32)[None] * 3)
+def test_logits_are_softmaxed_with_temperature():
+    logits = np.arange(10, dtype=np.float32)[None]
+    clf = _clf(lambda x: logits)
     p = clf.probabilities(_img())
     assert np.isclose(p.sum(), 1.0) and p.argmax() == 9
+    sharp = calibrated_softmax(logits, 0.5)
+    assert np.isclose(sharp.sum(), 1.0) and sharp[9] > p[9]  # T < 1 sharpens
+    assert np.allclose(calibrated_softmax(logits, 2.0), calibrated_softmax(logits / 2.0))
 
 
 def test_wrong_class_count_fails_fast():

@@ -3,7 +3,7 @@
     python -m scripts.evaluate path/to/val_dir [--limit 50]
 
 val_dir must hold one folder per class, named exactly like the ids in
-paddy_model/class_names.json:  val_dir/blast/*.jpg, val_dir/tungro/*.jpg ...
+disease_classifier_v1/class_names.json:  val_dir/blast/*.jpg, val_dir/tungro/*.jpg ...
 Use photos the model did NOT train on.
 
 It prints top-1 / top-3 accuracy, recall per class, and an accuracy-by-confidence
@@ -81,7 +81,7 @@ def main() -> None:
     samples = collect(args.val_dir, clf.class_ids, args.limit)
     if not samples:
         sys.exit("No images found. Expected val_dir/<class_id>/*.jpg")
-    print(f"{len(samples)} images, preprocess={clf.preprocess}, resize={settings.resize_filter}\n")
+    print(f"{len(samples)} images, model={settings.model_version}, input={clf.spec.input_shape}, T={clf.temperature:.3f}\n")
 
     probs = np.stack([clf.probabilities(p.read_bytes()) for p, _ in samples])
     y = np.array([label for _, label in samples])

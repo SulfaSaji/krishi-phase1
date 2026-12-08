@@ -2,56 +2,43 @@
 from __future__ import annotations
 
 import logging
-import os
-import threading
 import time
 from typing import Callable
 
 import numpy as np
 
 from ..config import Settings
-from .knowledge import Disease, load_knowledge
-from .preprocess import resolve_preprocess, to_batch
+from .knowledge import Disease, load_knowledge, load_temperature
+from .preprocess import ModelSpec, to_batch
 
 log = logging.getLogger("krishimithra.classifier")
 
-Backend = Callable[[np.ndarray], np.ndarray]  # (1,H,W,3) float32 -> (1,N)
-
-
-class _KerasBackend:
-    runtime = "keras"
-
-    def __init__(self, path):
-        os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # quiet TensorFlow start-up noise
-        import keras  # imported lazily so ONNX-only installs don't need TensorFlow
-
-        self._model = keras.models.load_model(str(path), compile=False)
-        self.has_rescaling = any(type(layer).__name__ == "Rescaling" for layer in self._model.layers)
-        self._lock = threading.Lock()  # one prediction at a time per model
-
-    def __call__(self, x: np.ndarray) -> np.ndarray:
-        with self._lock:
-            return np.asarray(self._model(x, training=False))
+Backend = Callable[[np.ndarray], np.ndarray]  # model input batch -> (1, N) logits
 
 
 class _OnnxBackend:
     runtime = "onnx"
-    has_rescaling = None  # not inspectable; assumed exported from the shipped model
 
-    def __init__(self, path, threads: int):
+    def __init__(self, path, spec: ModelSpec, threads: int):
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = threads
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self._sess = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
-        self._input = self._sess.get_inputs()[0].name
+        inputs = [i.name for i in self._sess.get_inputs()]
+        outputs = [o.name for o in self._sess.get_outputs()]
+        # Use the names from preprocess.json when the graph has them; otherwise the first input/output.
+        self._input = spec.input_name if spec.input_name in inputs else inputs[0]
+        self._output = spec.output_name if spec.output_name in outputs else outputs[0]
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
-        return self._sess.run(None, {self._input: x})[0]
+        return self._sess.run([self._output], {self._input: x})[0]
 
 
-def _softmax(z: np.ndarray) -> np.ndarray:
+def calibrated_softmax(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    """softmax(logits / T): T was fitted on the validation set so confidences match accuracy."""
+    z = np.asarray(logits, dtype=np.float64).reshape(-1) / temperature
     e = np.exp(z - z.max())
     return e / e.sum()
 
@@ -109,48 +96,44 @@ class Classifier:
         class_ids: list[str],
         diseases: dict[str, Disease],
         settings: Settings,
+        spec: ModelSpec | None = None,
+        temperature: float = 1.0,
         runtime: str = "custom",
-        preprocess: str = "none",
     ):
+        if temperature <= 0:
+            raise ValueError("temperature must be positive")
         self._backend = backend
         self.class_ids = class_ids
         self.diseases = diseases
         self.settings = settings
+        self.spec = spec or ModelSpec()
+        self.temperature = temperature
         self.runtime = runtime
-        self.preprocess = preprocess
         self._warmup()
 
     @classmethod
     def load(cls, settings: Settings) -> "Classifier":
         class_ids, diseases = load_knowledge(settings.class_names_path, settings.disease_info_path)
-        if settings.onnx_path.exists():
-            backend: Backend = _OnnxBackend(settings.onnx_path, settings.onnx_threads)
-        elif settings.model_path.exists():
-            backend = _KerasBackend(settings.model_path)
-        else:
-            raise FileNotFoundError(
-                f"No model found at {settings.model_path}. Put the .keras file in {settings.model_dir} or set MODEL_DIR."
-            )
-        runtime = backend.runtime
-        mode = resolve_preprocess(settings.preprocess, runtime, backend.has_rescaling)
-        log.info("Loaded %s model: %d classes, preprocess=%s", runtime, len(class_ids), mode)
-        if settings.preprocess != "auto" and backend.has_rescaling and mode != "none":
-            log.warning("The model scales pixels itself but PREPROCESS=%s adds scaling again; predictions will be wrong.", mode)
-        return cls(backend, class_ids, diseases, settings, runtime, mode)
+        if not settings.onnx_path.exists():
+            raise FileNotFoundError(f"No model found at {settings.onnx_path}. Set MODEL_DIR / ONNX_FILE.")
+        spec = ModelSpec.load(settings.preprocess_path) if settings.preprocess_path.exists() else ModelSpec()
+        temperature = load_temperature(settings.temperature_path)
+        backend = _OnnxBackend(settings.onnx_path, spec, settings.onnx_threads)
+        log.info(
+            "Loaded %s from %s: %d classes, input %s, temperature %.3f",
+            backend.runtime, settings.onnx_path, len(class_ids), spec.input_shape, temperature,
+        )
+        return cls(backend, class_ids, diseases, settings, spec, temperature, backend.runtime)
 
     def _warmup(self) -> None:
-        """The first call is slow (graph build). Do it at start-up and check the output size."""
-        s = self.settings.image_size
-        out = np.asarray(self._backend(np.zeros((1, s, s, 3), np.float32)))
+        """The first call is slow (graph optimisation). Do it at start-up and check the output size."""
+        out = np.asarray(self._backend(np.zeros(self.spec.input_shape, np.float32)))
         if out.shape[-1] != len(self.class_ids):
             raise ValueError(f"The model outputs {out.shape[-1]} classes but class_names.json lists {len(self.class_ids)}.")
 
     def probabilities(self, image_bytes: bytes) -> np.ndarray:
-        x = to_batch(image_bytes, self.settings.image_size, self.preprocess, self.settings.resize_filter)
-        probs = np.asarray(self._backend(x), dtype=np.float64).reshape(-1)
-        if probs.min() < 0 or not np.isclose(probs.sum(), 1.0, atol=1e-3):  # e.g. an export that returns logits
-            probs = _softmax(probs)
-        return probs
+        x = to_batch(image_bytes, self.spec)
+        return calibrated_softmax(self._backend(x), self.temperature)
 
     def predict(self, image_bytes: bytes) -> dict:
         t0 = time.perf_counter()

@@ -1,4 +1,4 @@
-"""Class order (from training) + disease display info and advice (from disease_info.json)."""
+"""Class order and calibration (from training) + disease display info and advice (from disease_info.json)."""
 from __future__ import annotations
 
 import json
@@ -61,3 +61,16 @@ def load_metrics(path: Path) -> dict | None:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def load_temperature(path: Path) -> float:
+    """Calibration temperature saved by the training notebook. Missing file -> 1.0 (no calibration)."""
+    try:
+        t = float(json.loads(Path(path).read_text(encoding="utf-8"))["temperature"])
+    except FileNotFoundError:
+        return 1.0
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise KnowledgeError(f"{path} must contain a numeric 'temperature'") from exc
+    if not t > 0:
+        raise KnowledgeError(f"{path}: temperature must be positive, got {t}")
+    return t

@@ -1,4 +1,4 @@
-// Phone photos are 3 to 8 MB; the model looks at 224 px. Shrinking before upload makes
+// Phone photos are 3 to 8 MB; the model looks at a 384 px centre crop. Shrinking before upload makes
 // the check fast on mobile data. (The server also copes with full-size photos.)
 
 export const MAX_SIDE = 1024;
